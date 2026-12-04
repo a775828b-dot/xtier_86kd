@@ -3,7 +3,7 @@
 本项目记录并公开了在 **8 × NVIDIA RTX PRO 6000D 84GB（Blackwell SM120，总显存 `669 GB`，双路 Xeon 6737P + 1 TiB DDR5 + 无 NVSwitch / 无 PCIe Switch）** 上部署 **`DeepSeek-V4.1-Flash-1017` + `DSpark`** 的全显存 `TP8 + Attention-DP8` 推理优化成果。
 
 > **开源边界说明（Open-Core 展示仓）**：
-> - **本公开仓库包含**：最终 Wave 4 全量 56 格（`8K → 1M × 1 → 64`）与 70 分钟真实 `@deepseek-ai/dsh` 编程压测战报、全部脱敏原始 JSON 数据、公开可复现的压测脚本（`bench/`），以及 [**五大核心支柱实现方法与关键算法伪代码（`docs/ARCHITECTURE.md`）**](docs/ARCHITECTURE.md)。
+> - **本公开仓库包含**：最终 Wave 4 全量 56 格（`8K → 1M × 1 → 64`）与 70 分钟真实 `@deepseek-ai/dsh` 编程压测战报、全部脱敏原始 JSON 数据、公开可复现的压测脚本（`bench/`）、[**五大核心支柱实现方法与关键算法伪代码（`docs/ARCHITECTURE.md`）**](docs/ARCHITECTURE.md)，以及针对 SGLang 长会话多模态前缀缓存失效 Bug 的独立修复补丁（[`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）。
 > - **保留闭源部分**：底层 SM120 CUDA/Triton 内核、零侵入运行时调度与通信钩子、DeepInfer 逐字节对齐补丁、10 形状 MXFP8 静态路由表以及生产网关与控制台源码保留在私有研发仓库中，本仓库不公开相关生产源码。
 
 ---
@@ -65,6 +65,21 @@
 | **4. 跨槽 FP8 + 共享大页 + Wave 4 零空转** | `S1a` 图内打包 FP8 减半跨 UPI 字节；`S3` 节点内 2 MiB 共享大页 Engram 异步预取；Wave 4 锁步空闲间隔清零 + 带 `ncclGroupStart` 深度守卫的等长原生 NCCL；无 Switch 实证熔断 EP8 | 跨 UPI 字节 **`-48.4%`**，冷 Prefill 冲顶 **`38,570 tok/s`**，单步省 `2.31 ms` | [详见支柱四](docs/ARCHITECTURE.md#五支柱四跨槽-fp8-减半-s1a共享大页-engram-s3-与-wave-4-无损快路径) |
 | **5. 真实 Agent 全链路护航** | `:8000` 网关跳过共享 `system/tools` 做 BLAKE2b 前缀粘滞路由 + 过载降级；混跑任意卡 Decode 时自动压块 `2048`；双路 112 核绑卡 + 16 核隔离 | 真实 `dsh` 命中 **`24.1% → 98.7%`**，32 并发均速 **`100.9 tok/s` 破百** | [详见支柱五](docs/ARCHITECTURE.md#六支柱五真实-agent-生产护航粘滞路由--保护分块--numa-绑核) |
 
+### 生产 Bug 修复：长会话多模态插图导致 Prefill 全量重算（已修复）
+
+- **问题现象**：长文本多轮对话（例如 `300K–420K` token）中突然插入图片（`0→1` 图）或继续追加新图片（`1→2` 图）时，即使网关前缀粘滞路由已命中原 DP Rank，KV Prefix Cache 命中仍会跌落至 **`0`**，触发整段历史上下文全量冷 Prefill 重算（`420K` 场景 TTFT `~27–39s`）。
+- **根因定位**：上游 SGLang `python/sglang/srt/managers/schedule_batch.py` 中的 `Req.bind_multimodal_cache_namespace()` 对所有含 `mm_items` 的请求无条件覆写 `self.cache_salt = "sglang-mm-v1:" + hash(user_salt, ordered_mm_identities)`，强行把“纯文本会话”与“插图/增图后的同一会话”隔离到不同的 RadixCache / HiCache 命名空间。
+- **修复方案**（补丁文件：[`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）：
+  - DeepSeek-V4.1 已通过 `pad_mm_tokens` 向 `origin_input_ids` 每个图片区间写入 `4 × 62-bit`（**248-bit**）SHA-256 宽哨兵并在前向推理前还原回原始 `image_token_id`（不影响 Engram 与视觉路由）。
+  - 补丁在 `bind_multimodal_cache_namespace()` 中校验全部 `mm_items` 均已逐位写入完整 `>= 4` token 宽哨兵后，保留原始 `self._user_cache_salt`，让图片之前的全部文本及历史图片 KV 正常命中复用。
+  - 对 `<4` token 短媒体、缺失 `offsets` 或未宽哨兵填充的请求自动回退原 `sglang-mm-v1:` 命名空间隔离；提供 `SGLANG_MM_WIDE_PAD_SHARED_PREFIX=0` 一键回退开关。
+- **应用方法**：
+  ```bash
+  cd <sglang_root>
+  patch -p1 < /path/to/xtier_86kd/patches/sglang-mm-wide-pad-shared-prefix.patch
+  ```
+- **离线验证结果（`80/80` 全绿）**：覆盖 `UnifiedTreeCore` 与 `RadixCache` × `page_size=1/16/64/128`：`0→1` 插图前缀命中从 **`0` → `99.1%`**（`14,336 / 14,461` @ `page_size=128`），`1→2` 增图从 **`0` → `99.9%`**（`14,720 / 14,741`）；同位置同尺寸不同图片 **0 误命中**；多租户 `cache_salt` 隔离、短媒体回退、回退开关、Engram 还原与 HiCache SHA-256 键隔离全部通过。
+
 ---
 
 ## 三、评测复现工具（适用于任意 OpenAI 兼容推理服务）
@@ -92,6 +107,8 @@ xtier_86kd/
 ├── LICENSE                                    # Apache-2.0（覆盖本公开仓库文档、报告与评测脚本）
 ├── docs/
 │   └── ARCHITECTURE.md                        # 五大核心支柱架构图、实现方法与关键算法伪代码
+├── patches/
+│   └── sglang-mm-wide-pad-shared-prefix.patch # SGLang 长会话多模态插图前缀缓存失效修复补丁（80/80 验证通过）
 └── bench/
     ├── bench_serving.py                       # 多并发两阶段冷 Prefill / Decode 基准工具
     ├── agent_replay.py                        # 多轮并发 Agent 回放与日志分析工具

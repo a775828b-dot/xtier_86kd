@@ -1,0 +1,54 @@
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1010,14 +1010,46 @@
+         self.bind_multimodal_cache_namespace()
+ 
+     def bind_multimodal_cache_namespace(self) -> None:
+-        """Protect KV lookup with full identities, not partial pad-token matches.
++        """Protect KV lookup with full identities while preserving text prefixes.
+ 
+-        A media span can contain only one token, so even wide pad sentinels
+-        cannot carry its entire digest. Scope both the radix tree and storage
+-        to the ordered media identities. This deliberately gives up text-prefix
+-        sharing across different media while preserving same-media reuse.
++        When every multimodal item already has its full wide-pad sentinel
++        sequence (4 x 62-bit = 248 bits of SHA-256 identity) written verbatim
++        into ``origin_input_ids`` at its declared offsets, keep the caller's
++        ``cache_salt`` so long conversations preserve prefix-cache reuse when
++        images are appended (0->1 image, 1->2 images, etc.).
++
++        Fall back to scoping ``cache_salt`` by ordered media identities for
++        short spans (< 4 tokens), missing offsets, unpadded token sequences,
++        or when ``SGLANG_MM_WIDE_PAD_SHARED_PREFIX=0``.
+         """
+         if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
++            import os
++
++            if os.environ.get("SGLANG_MM_WIDE_PAD_SHARED_PREFIX", "1") != "0":
++                ids = self.origin_input_ids
++                n_ids = len(ids)
++                fully_wide_padded = bool(n_ids)
++                for item in self.multimodal_inputs.mm_items:
++                    item.set_pad_value()
++                    pads = item.padding_values()
++                    if len(pads) < 4 or not item.offsets:
++                        fully_wide_padded = False
++                        break
++                    for start, end in item.offsets:
++                        span_end = min(end + 1, n_ids)
++                        if (
++                            start < 0
++                            or span_end - start < len(pads)
++                            or tuple(ids[start : start + len(pads)]) != pads
++                        ):
++                            fully_wide_padded = False
++                            break
++                    if not fully_wide_padded:
++                        break
++                if fully_wide_padded:
++                    self.cache_salt = self._user_cache_salt
++                    return
++
+             identities = tuple(
+                 item.cache_key for item in self.multimodal_inputs.mm_items
+             )
