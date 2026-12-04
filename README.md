@@ -3,7 +3,7 @@
 本项目记录并公开了在 **8 × NVIDIA RTX PRO 6000D 84GB（Blackwell SM120，总显存 `669 GB`，双路 Xeon 6737P + 1 TiB DDR5 + 无 NVSwitch / 无 PCIe Switch）** 上部署 **`DeepSeek-V4.1-Flash-1017` + `DSpark`** 的全显存 `TP8 + Attention-DP8` 推理优化成果。
 
 > **开源边界说明（Open-Core 展示仓）**：
-> - **本公开仓库包含**：最终 Wave 4 全量 56 格（`8K → 1M × 1 → 64`）与 70 分钟真实 `@deepseek-ai/dsh` 编程压测战报、全部脱敏原始 JSON 数据、公开可复现的压测脚本（`bench/`）、[**五大核心支柱实现方法与关键算法伪代码（`docs/ARCHITECTURE.md`）**](docs/ARCHITECTURE.md)，以及针对 SGLang 长会话多模态前缀缓存失效 Bug 的独立修复补丁（[`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）。
+> - **本公开仓库包含**：最终 Wave 4 全量 56 格（`8K → 1M × 1 → 64`）与 70 分钟真实 `@deepseek-ai/dsh` 编程压测战报、全部脱敏原始 JSON 数据、公开可复现的压测脚本（`bench/`）、[**五大核心支柱实现方法与关键算法伪代码（`docs/ARCHITECTURE.md`）**](docs/ARCHITECTURE.md)，以及针对 SGLang 长会话多模态前缀缓存失效 Bug 的独立修复源码（[`patches/sglang_mm_wide_pad_shared_prefix.py`](patches/sglang_mm_wide_pad_shared_prefix.py) 与 [`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）。
 > - **保留闭源部分**：底层 SM120 CUDA/Triton 内核、零侵入运行时调度与通信钩子、DeepInfer 逐字节对齐补丁、10 形状 MXFP8 静态路由表以及生产网关与控制台源码保留在私有研发仓库中，本仓库不公开相关生产源码。
 
 ---
@@ -69,14 +69,58 @@
 
 - **问题现象**：长文本多轮对话（例如 `300K–420K` token）中突然插入图片（`0→1` 图）或继续追加新图片（`1→2` 图）时，即使网关前缀粘滞路由已命中原 DP Rank，KV Prefix Cache 命中仍会跌落至 **`0`**，触发整段历史上下文全量冷 Prefill 重算（`420K` 场景 TTFT `~27–39s`）。
 - **根因定位**：上游 SGLang `python/sglang/srt/managers/schedule_batch.py` 中的 `Req.bind_multimodal_cache_namespace()` 对所有含 `mm_items` 的请求无条件覆写 `self.cache_salt = "sglang-mm-v1:" + hash(user_salt, ordered_mm_identities)`，强行把“纯文本会话”与“插图/增图后的同一会话”隔离到不同的 RadixCache / HiCache 命名空间。
-- **修复方案**（补丁文件：[`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）：
+- **修复方案**（独立修复源码：[`patches/sglang_mm_wide_pad_shared_prefix.py`](patches/sglang_mm_wide_pad_shared_prefix.py)，标准 diff 补丁：[`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）：
   - DeepSeek-V4.1 已通过 `pad_mm_tokens` 向 `origin_input_ids` 每个图片区间写入 `4 × 62-bit`（**248-bit**）SHA-256 宽哨兵并在前向推理前还原回原始 `image_token_id`（不影响 Engram 与视觉路由）。
   - 补丁在 `bind_multimodal_cache_namespace()` 中校验全部 `mm_items` 均已逐位写入完整 `>= 4` token 宽哨兵后，保留原始 `self._user_cache_salt`，让图片之前的全部文本及历史图片 KV 正常命中复用。
   - 对 `<4` token 短媒体、缺失 `offsets` 或未宽哨兵填充的请求自动回退原 `sglang-mm-v1:` 命名空间隔离；提供 `SGLANG_MM_WIDE_PAD_SHARED_PREFIX=0` 一键回退开关。
-- **应用方法**：
+- **核心修复源码**（`python/sglang/srt/managers/schedule_batch.py` → `Req.bind_multimodal_cache_namespace`）：
+  ```python
+  def bind_multimodal_cache_namespace(self) -> None:
+      if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
+          import os
+
+          if os.environ.get("SGLANG_MM_WIDE_PAD_SHARED_PREFIX", "1") != "0":
+              ids = self.origin_input_ids
+              n_ids = len(ids)
+              fully_wide_padded = bool(n_ids)
+              for item in self.multimodal_inputs.mm_items:
+                  item.set_pad_value()
+                  pads = item.padding_values()
+                  if len(pads) < 4 or not item.offsets:
+                      fully_wide_padded = False
+                      break
+                  for start, end in item.offsets:
+                      span_end = min(end + 1, n_ids)
+                      if (
+                          start < 0
+                          or span_end - start < len(pads)
+                          or tuple(ids[start : start + len(pads)]) != pads
+                      ):
+                          fully_wide_padded = False
+                          break
+                  if not fully_wide_padded:
+                      break
+              if fully_wide_padded:
+                  self.cache_salt = self._user_cache_salt
+                  return
+
+          identities = tuple(
+              item.cache_key for item in self.multimodal_inputs.mm_items
+          )
+          self.cache_salt = (
+              "sglang-mm-v1:"
+              + structured_digest((self._user_cache_salt, identities)).hex()
+          )
+  ```
+- **应用方法（任选其一）**：
   ```bash
+  # 方式 1：直接打源码补丁（或将上方函数替换进 schedule_batch.py）
   cd <sglang_root>
   patch -p1 < /path/to/xtier_86kd/patches/sglang-mm-wide-pad-shared-prefix.patch
+
+  # 方式 2：零侵入运行时挂载（放入 sitecustomize.py 或启动入口）
+  # PYTHONPATH=/path/to/xtier_86kd/patches
+  # python -c "from sglang_mm_wide_pad_shared_prefix import install; install()"
   ```
 - **离线验证结果（`80/80` 全绿）**：覆盖 `UnifiedTreeCore` 与 `RadixCache` × `page_size=1/16/64/128`：`0→1` 插图前缀命中从 **`0` → `99.1%`**（`14,336 / 14,461` @ `page_size=128`），`1→2` 增图从 **`0` → `99.9%`**（`14,720 / 14,741`）；同位置同尺寸不同图片 **0 误命中**；多租户 `cache_salt` 隔离、短媒体回退、回退开关、Engram 还原与 HiCache SHA-256 键隔离全部通过。
 
@@ -108,7 +152,8 @@ xtier_86kd/
 ├── docs/
 │   └── ARCHITECTURE.md                        # 五大核心支柱架构图、实现方法与关键算法伪代码
 ├── patches/
-│   └── sglang-mm-wide-pad-shared-prefix.patch # SGLang 长会话多模态插图前缀缓存失效修复补丁（80/80 验证通过）
+│   ├── sglang_mm_wide_pad_shared_prefix.py    # SGLang 长会话多模态插图前缀缓存修复源码（可直接替换或运行时 install()）
+│   └── sglang-mm-wide-pad-shared-prefix.patch # 同等修复的标准 unified diff 补丁（80/80 验证通过）
 └── bench/
     ├── bench_serving.py                       # 多并发两阶段冷 Prefill / Decode 基准工具
     ├── agent_replay.py                        # 多轮并发 Agent 回放与日志分析工具
