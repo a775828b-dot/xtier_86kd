@@ -3,7 +3,7 @@
 本项目记录并公开了在 **8 × NVIDIA RTX PRO 6000D 84GB（Blackwell SM120，总显存 `669 GB`，双路 Xeon 6737P + 1 TiB DDR5 + 无 NVSwitch / 无 PCIe Switch）** 上部署 **`DeepSeek-V4.1-Flash-1017` + `DSpark`** 的全显存 `TP8 + Attention-DP8` 推理优化成果。
 
 > **开源边界说明（Open-Core 展示仓）**：
-> - **本公开仓库包含**：最终 Wave 4 全量 56 格（`8K → 1M × 1 → 64`）与 70 分钟真实 `@deepseek-ai/dsh` 编程压测战报、全部脱敏原始 JSON 数据、公开可复现的压测脚本（`bench/`）、[**五大核心支柱实现方法与关键算法伪代码（`docs/ARCHITECTURE.md`）**](docs/ARCHITECTURE.md)，以及针对 SGLang 长会话多模态前缀缓存失效 Bug 的独立修复源码（[`patches/sglang_mm_wide_pad_shared_prefix.py`](patches/sglang_mm_wide_pad_shared_prefix.py) 与 [`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）。
+> - **本公开仓库包含**：最终 Wave 4 全量 56 格（`8K → 1M × 1 → 64`）与 70 分钟真实 `@deepseek-ai/dsh` 编程压测战报、全部脱敏原始 JSON 数据、公开可复现的压测脚本（`bench/`）、[**五大核心支柱实现方法与关键算法伪代码（`docs/ARCHITECTURE.md`）**](docs/ARCHITECTURE.md)，以及两项生产问题独立修复源码：SGLang 长会话多模态前缀缓存修复（[`patches/sglang_mm_wide_pad_shared_prefix.py`](patches/sglang_mm_wide_pad_shared_prefix.py) / [`patches/sglang-mm-wide-pad-shared-prefix.patch`](patches/sglang-mm-wide-pad-shared-prefix.patch)）与多协议 DP8 粘滞路由器（[`patches/tf500_dp_router.py`](patches/tf500_dp_router.py)）。
 > - **保留闭源部分**：底层 SM120 CUDA/Triton 内核、零侵入运行时调度与通信钩子、DeepInfer 逐字节对齐补丁、10 形状 MXFP8 静态路由表以及生产网关与控制台源码保留在私有研发仓库中，本仓库不公开相关生产源码。
 
 ---
@@ -124,6 +124,29 @@
   ```
 - **离线验证结果（`80/80` 全绿）**：覆盖 `UnifiedTreeCore` 与 `RadixCache` × `page_size=1/16/64/128`：`0→1` 插图前缀命中从 **`0` → `99.1%`**（`14,336 / 14,461` @ `page_size=128`），`1→2` 增图从 **`0` → `99.9%`**（`14,720 / 14,741`）；同位置同尺寸不同图片 **0 误命中**；多租户 `cache_salt` 隔离、短媒体回退、回退开关、Engram 还原与 HiCache SHA-256 键隔离全部通过。
 
+### 生产 Bug 修复：多协议 DP8 粘滞路由（`/v1/messages`、`/v1/responses`、`/v1/completions`）
+
+- **问题现象**：在 `TP8 + Attention-DP8`（8 个独立 RadixCache）或多实例部署下，仅 `/v1/chat/completions` 粘滞路由生效，而 Anthropic `/v1/messages`（Claude Code）、OpenAI `/v1/responses`（Codex）以及 `<4096` 字符增量 `/v1/completions` 粘滞命中率极低（线上修复前 `/v1/messages` 仅 **4.7%**，`/v1/responses` **0%**）。
+- **根因定位**：
+  1. 旧版 `ROUTABLE_PATHS` 遗漏 `"/v1/messages"`，请求直接 `passthrough` 跳过 `X-Data-Parallel-Rank` 注入；
+  2. Claude Code 每轮会将 `"cache_control": {"type": "ephemeral"}` 从旧消息/工具挪到最新一轮，并可能动态追加工具（`ToolSearch`），原始前缀哈希在 `messages[0]` 即断链；
+  3. `/v1/responses` 缺少 `input: list[dict]` 解析、首轮字符串 ↔ 次轮 `input_text` 块归一化、`status`/`id` 易变字段剥离，以及 `prompt_cache_key` / `previous_response_id` 会话亲和；
+  4. `/v1/completions` 原按固定 `4096` 字符切块，短续写无公共前缀边界。
+- **修复源码**（纯标准库、零外部依赖，可直接替换或对照合并）：[`patches/tf500_dp_router.py`](patches/tf500_dp_router.py)
+  - 补全 `ROUTABLE_PATHS`（含 `/v1/messages`）并统一 `path.rstrip("/")`；
+  - 递归剥离 `cache_control`、`status` 与 Responses 消息 `id`，统一字符串与 `text`/`input_text`/`output_text` 单文本块表示，放宽 Responses 项上限至 `512`；
+  - 四级粘滞查找（跳过纯 `system`/`developer` 防 Rank 0 热点）：`previous_response_id` → 含 `tools` 精确前缀 → 显式会话键（`prompt_cache_key`、`conversation`、Claude Code `_session_`、`session_id`/`x-session-id` 等 Header）→ 忽略 `tools` 前缀兜底；
+  - `/v1/completions` 改用渐进边界（`256 / 1024 / 4096...` 字符、`64 / 256 / 1024...` token IDs）；
+  - SGLang 侧无需改动（已验证 `sglang/srt/entrypoints/anthropic/serving.py` 会将 `raw_request` 转发给 `openai_serving_chat`，原生消费 `X-Data-Parallel-Rank`）。
+- **快速自测与接入注意**：
+  ```bash
+  # 运行内置多协议自测（覆盖 Claude Code / Codex / Completions / 防 system 热点）
+  python patches/tf500_dp_router.py
+  ```
+  - 代理层需保持**单进程运行**（内存 LRU 不跨 worker 共享）；判断 >64 KB 请求体是否解析 JSON 时同步改用 `path.rstrip("/") in ROUTABLE_PATHS`；释放租约时可透传 `response_id=extract_response_id(...)`；若高并发回放出现 `overload_fallback`，可调大 `TF500_PROXY_STICKY_MAX_SKEW`（默认 `4`）。
+  - 统计侧注意：SGLang `/v1/messages` 在 `cached_tokens == 0` 时会按 Anthropic 规范省略 `cache_read_input_tokens` 字段（开启 `--enable-cache-report` 且真实命中 `> 0` 时正常返回）。
+- **线上实测收益**：修复上线后 `/v1/messages`（Claude Code）粘滞命中率从 **4.7% → 99.5%**、真实 KV 缓存命中 **`99.3%`**；`/v1/responses` 真实 KV 缓存命中 **`97.7%`**。
+
 ---
 
 ## 三、评测复现工具（适用于任意 OpenAI 兼容推理服务）
@@ -153,7 +176,8 @@ xtier_86kd/
 │   └── ARCHITECTURE.md                        # 五大核心支柱架构图、实现方法与关键算法伪代码
 ├── patches/
 │   ├── sglang_mm_wide_pad_shared_prefix.py    # SGLang 长会话多模态插图前缀缓存修复源码（可直接替换或运行时 install()）
-│   └── sglang-mm-wide-pad-shared-prefix.patch # 同等修复的标准 unified diff 补丁（80/80 验证通过）
+│   ├── sglang-mm-wide-pad-shared-prefix.patch # 同等修复的标准 unified diff 补丁（80/80 验证通过）
+│   └── tf500_dp_router.py                     # 多协议 DP8 粘滞路由器源码（支持 Chat / Messages / Responses / Completions）
 └── bench/
     ├── bench_serving.py                       # 多并发两阶段冷 Prefill / Decode 基准工具
     ├── agent_replay.py                        # 多轮并发 Agent 回放与日志分析工具
