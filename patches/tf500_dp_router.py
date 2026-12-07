@@ -37,6 +37,9 @@ Environment variables
   TF500_PROXY_STICKY_TTL_S        LRU entry TTL in seconds (default "7200").
   TF500_PROXY_STICKY_MAX_INFLIGHT Hard inflight cap per rank before fallback (default "8").
   TF500_PROXY_STICKY_MAX_SKEW     Max inflight skew vs least-loaded rank (default "4").
+  TF500_PROXY_STICKY_MISS_POLICY  "least_loaded" (default) or "hash" (deterministic anchor hash on miss).
+  TF500_PROXY_STICKY_NOKEY_RANK   Fixed rank for keyless requests ("-1" default = least_loaded; or 0..dp_size-1).
+  TF500_PROXY_STICKY_FALLBACK_MIGRATE "0" (default, do not migrate LRU on overload_fallback) or "1" (legacy).
 
 Proxy integration notes
 -----------------------
@@ -84,7 +87,7 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
-def _env_int(name: str, default: int, minimum: int = 0) -> int:
+def _env_int(name: str, default: int, minimum: int | None = 0) -> int:
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
         return default
@@ -92,7 +95,15 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         value = int(raw.strip())
     except ValueError:
         return default
-    return max(minimum, value)
+    return max(minimum, value) if minimum is not None else value
+
+
+def _env_miss_policy(name: str, default: str = "least_loaded") -> str:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    return val if val in ("least_loaded", "hash") else default
 
 
 def _canonical_bytes(value) -> bytes:
@@ -398,6 +409,9 @@ class PrefixStickyDPRouter:
         max_inflight: int | None = None,
         max_skew: int | None = None,
         enabled: bool | None = None,
+        miss_policy: str | None = None,
+        nokey_rank: int | None = None,
+        fallback_migrate: bool | None = None,
         clock=time.monotonic,
     ):
         self._explicit_enabled = enabled
@@ -407,6 +421,15 @@ class PrefixStickyDPRouter:
         self.ttl_s = float(ttl_s if ttl_s is not None else _env_int("TF500_PROXY_STICKY_TTL_S", 7200, 1))
         self.max_inflight = max_inflight if max_inflight is not None else _env_int("TF500_PROXY_STICKY_MAX_INFLIGHT", 8, 1)
         self.max_skew = max_skew if max_skew is not None else _env_int("TF500_PROXY_STICKY_MAX_SKEW", 4, 1)
+        raw_policy = (miss_policy or "").strip().lower() if miss_policy is not None else _env_miss_policy("TF500_PROXY_STICKY_MISS_POLICY", "least_loaded")
+        self.miss_policy = raw_policy if raw_policy in ("least_loaded", "hash") else "least_loaded"
+        raw_nokey = nokey_rank if nokey_rank is not None else _env_int("TF500_PROXY_STICKY_NOKEY_RANK", -1, None)
+        self.nokey_rank = raw_nokey if 0 <= raw_nokey < self.dp_size else -1
+        self.fallback_migrate = (
+            bool(fallback_migrate)
+            if fallback_migrate is not None
+            else _env_bool("TF500_PROXY_STICKY_FALLBACK_MIGRATE", False)
+        )
         self._clock = clock
 
         self._lock = threading.Lock()
@@ -513,6 +536,13 @@ class PrefixStickyDPRouter:
             return RouteLease(rank=None, reason="disabled")
 
         now = self._clock()
+        has_any_key = bool(pinned_keys or hashes or session_keys or fallback_hashes)
+        # Stable anchor for deterministic hash-on-miss: prefer explicit session key, else first non-system prefix hash.
+        anchor_key = (
+            session_keys[0]
+            if session_keys
+            else (hashes[0] if hashes else (fallback_hashes[0] if fallback_hashes else None))
+        )
         with self._lock:
             hit_rank = self._lookup_longest_locked(pinned_keys, now)
             if hit_rank is None:
@@ -521,8 +551,9 @@ class PrefixStickyDPRouter:
                 hit_rank = self._lookup_longest_locked(session_keys, now)
             if hit_rank is None:
                 hit_rank = self._lookup_longest_locked(fallback_hashes, now)
+
+            min_reqs = min(self._inflight_reqs)
             if hit_rank is not None:
-                min_reqs = min(self._inflight_reqs)
                 overloaded = (
                     self._inflight_reqs[hit_rank] >= self.max_inflight
                     or (self._inflight_reqs[hit_rank] - min_reqs) >= self.max_skew
@@ -535,6 +566,34 @@ class PrefixStickyDPRouter:
                     rank = hit_rank
                     reason = "sticky_hit"
                     self._hits += 1
+            elif not has_any_key and self.nokey_rank >= 0:
+                target = self.nokey_rank
+                overloaded = (
+                    self._inflight_reqs[target] >= self.max_inflight
+                    or (self._inflight_reqs[target] - min_reqs) >= self.max_skew
+                )
+                if overloaded:
+                    rank = self._pick_least_loaded_locked()
+                    reason = "overload_fallback"
+                    self._overload_fallbacks += 1
+                else:
+                    rank = target
+                    reason = "nokey_pinned"
+                    self._misses += 1
+            elif self.miss_policy == "hash" and anchor_key is not None:
+                target = int.from_bytes(anchor_key[:8], "big") % self.dp_size
+                overloaded = (
+                    self._inflight_reqs[target] >= self.max_inflight
+                    or (self._inflight_reqs[target] - min_reqs) >= self.max_skew
+                )
+                if overloaded:
+                    rank = self._pick_least_loaded_locked()
+                    reason = "overload_fallback"
+                    self._overload_fallbacks += 1
+                else:
+                    rank = target
+                    reason = "hash_miss"
+                    self._misses += 1
             else:
                 rank = self._pick_least_loaded_locked()
                 reason = "least_loaded"
@@ -570,10 +629,12 @@ class PrefixStickyDPRouter:
                 self._inflight_reqs[r] = max(0, self._inflight_reqs[r] - 1)
                 self._inflight_tokens[r] = max(0, self._inflight_tokens[r] - lease.est_tokens)
                 if ok:
-                    if lease.extra_keys:
-                        self._record_hashes_locked(lease.extra_keys, r, now)
-                    if lease.hashes:
-                        self._record_hashes_locked(lease.hashes, r, now)
+                    migrate = (lease.reason != "overload_fallback") or self.fallback_migrate
+                    if migrate:
+                        if lease.extra_keys:
+                            self._record_hashes_locked(lease.extra_keys, r, now)
+                        if lease.hashes:
+                            self._record_hashes_locked(lease.hashes, r, now)
                     if isinstance(response_id, str) and response_id.strip():
                         resp_key = _step_hash(b"resp_id:v1", response_id.strip().encode("utf-8"))
                         self._record_hashes_locked([resp_key], r, now)
@@ -585,6 +646,9 @@ class PrefixStickyDPRouter:
             return {
                 "enabled": self.is_enabled(),
                 "dp_size": self.dp_size,
+                "miss_policy": self.miss_policy,
+                "nokey_rank": self.nokey_rank,
+                "fallback_migrate": self.fallback_migrate,
                 "lru_size": len(self._lru),
                 "inflight_reqs": list(self._inflight_reqs),
                 "hits": self._hits,
@@ -686,6 +750,58 @@ def _self_test() -> None:
     )
     assert s2.reason == "least_loaded" and s2.rank != s1.rank
     router.release(s2, ok=True)
+
+    # 5. overload_fallback does NOT migrate session ownership by default (fallback_migrate=False)
+    fb_router = PrefixStickyDPRouter(dp_size=4, max_inflight=4, max_skew=2, enabled=True)
+    f0 = fb_router.acquire("/v1/chat/completions", {}, {"messages": [{"role": "user", "content": "long-sess"}]}, raw_len=1000)
+    home = f0.rank
+    fb_router.release(f0, ok=True)
+    blockers = [
+        fb_router.acquire("/v1/chat/completions", {"X-Data-Parallel-Rank": str(home)}, {"messages": [{"role": "user", "content": f"blk-{i}"}]}, raw_len=200)
+        for i in range(2)
+    ]
+    f1 = fb_router.acquire(
+        "/v1/chat/completions",
+        {},
+        {"messages": [{"role": "user", "content": "long-sess"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "turn2"}]},
+        raw_len=1200,
+    )
+    assert f1.reason == "overload_fallback" and f1.rank != home
+    fb_router.release(f1, ok=True)
+    for b in blockers:
+        fb_router.release(b, ok=True)
+    f2 = fb_router.acquire(
+        "/v1/chat/completions",
+        {},
+        {"messages": [{"role": "user", "content": "long-sess"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "turn2"}, {"role": "assistant", "content": "done"}, {"role": "user", "content": "turn3"}]},
+        raw_len=1500,
+    )
+    assert f2.reason == "sticky_hit" and f2.rank == home
+    fb_router.release(f2, ok=True)
+
+    # 6. miss_policy="hash": deterministic across concurrent cold burst & proxy restart (empty LRU)
+    h_router = PrefixStickyDPRouter(dp_size=8, enabled=True, miss_policy="hash")
+    hp1 = {"messages": [{"role": "user", "content": "concurrent-root"}]}
+    hl1 = h_router.acquire("/v1/chat/completions", {}, hp1, raw_len=500)
+    hl2 = h_router.acquire("/v1/chat/completions", {}, hp1, raw_len=500)
+    assert hl1.reason == "hash_miss" and hl2.reason == "hash_miss" and hl1.rank == hl2.rank
+    h_router.release(hl1, ok=True)
+    h_router.release(hl2, ok=True)
+    h_router.reset()  # Simulate proxy restart (empty LRU)
+    hl3 = h_router.acquire(
+        "/v1/chat/completions",
+        {},
+        {"messages": [{"role": "user", "content": "concurrent-root"}, {"role": "assistant", "content": "r1"}, {"role": "user", "content": "turn2"}]},
+        raw_len=900,
+    )
+    assert hl3.reason == "hash_miss" and hl3.rank == hl1.rank
+    h_router.release(hl3, ok=True)
+
+    # 7. nokey_rank pins keyless / system-only requests to fixed rank
+    nk_router = PrefixStickyDPRouter(dp_size=8, enabled=True, nokey_rank=3)
+    nkl = nk_router.acquire("/v1/chat/completions", {}, {"messages": [{"role": "system", "content": "sys only"}]}, raw_len=100)
+    assert nkl.reason == "nokey_pinned" and nkl.rank == 3
+    nk_router.release(nkl, ok=True)
 
     print("tf500_dp_router self-test: PASS", router.stats())
 

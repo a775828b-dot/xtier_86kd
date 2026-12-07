@@ -144,6 +144,10 @@
   python patches/tf500_dp_router.py
   ```
   - 代理层需保持**单进程运行**（内存 LRU 不跨 worker 共享）；判断 >64 KB 请求体是否解析 JSON 时同步改用 `path.rstrip("/") in ROUTABLE_PATHS`；释放租约时可透传 `response_id=extract_response_id(...)`；若高并发回放出现 `overload_fallback`，可调大 `TF500_PROXY_STICKY_MAX_SKEW`（默认 `4`）。
+  - 行为开关（均通过环境变量零改代码生效）：
+    - `TF500_PROXY_STICKY_FALLBACK_MIGRATE=0|1`（默认 **`0`**：`overload_fallback` 仅溢出当前单笔请求，**不改写原会话 LRU 归属**，下一轮自动回到原 rank 继续吃热前缀，避免一次抖动导致永久搬家与反复冷重算）；
+    - `TF500_PROXY_STICKY_MISS_POLICY=least_loaded|hash`（默认 `least_loaded` 保证单进程精准均衡；多副本代理或频繁重启容器可设 `hash`，按 `session_keys[0]` / 首条非 system 前缀稳定锚点确定性取模并保留过载保护）；
+    - `TF500_PROXY_STICKY_NOKEY_RANK=-1|0..7`（默认 `-1` 走负载均衡；设 `0..7` 可将无键/纯 system 短请求收敛至指定 rank）。
   - 统计侧注意：SGLang `/v1/messages` 在 `cached_tokens == 0` 时会按 Anthropic 规范省略 `cache_read_input_tokens` 字段（开启 `--enable-cache-report` 且真实命中 `> 0` 时正常返回）。
 - **线上实测收益**：修复上线后 `/v1/messages`（Claude Code）粘滞命中率从 **4.7% → 99.5%**、真实 KV 缓存命中 **`99.3%`**；`/v1/responses` 真实 KV 缓存命中 **`97.7%`**。
 
